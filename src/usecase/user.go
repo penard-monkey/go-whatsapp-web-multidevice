@@ -30,6 +30,9 @@ type serviceUser struct {
 	chatStorageRepo         domainChatStorage.IChatStorageRepository
 	validateJIDFn           func(client *whatsmeow.Client, phone string) (types.JID, error)
 	getProfilePictureInfoFn func(ctx context.Context, client *whatsmeow.Client, jid types.JID, params *whatsmeow.GetProfilePictureParams) (*types.ProfilePictureInfo, error)
+	// SAYWHAT-PATCH: user-check-jid. nil means the client's own
+	// IsOnWhatsApp; tests set it to fake WhatsApp's answer.
+	isOnWhatsAppFn func(ctx context.Context, client *whatsmeow.Client, phones []string) ([]types.IsOnWhatsAppResponse, error)
 }
 
 var _ domainUser.IUserContactsDetailed = (*serviceUser)(nil)
@@ -515,18 +518,13 @@ func (service serviceUser) ChangePushName(ctx context.Context, request domainUse
 }
 
 func (service serviceUser) IsOnWhatsApp(ctx context.Context, request domainUser.CheckRequest) (response domainUser.CheckResponse, err error) {
-	jid, err := utils.ParsePhoneJID(request.Phone)
-	if err != nil {
-		return response, pkgError.InvalidJID(err.Error())
-	}
 	client := whatsapp.ClientFromContext(ctx)
 	if client == nil {
 		return response, pkgError.ErrWaCLI
 	}
 	utils.MustLogin(client)
 
-	_, response.IsOnWhatsApp, err = utils.ResolveOnWhatsapp(client, jid)
-	return response, err
+	return service.checkOnWhatsApp(ctx, client, request.Phone)
 }
 
 func (service serviceUser) SubscribePresence(ctx context.Context, request domainUser.SubscribePresenceRequest) (response domainUser.SubscribePresenceResponse, err error) {
@@ -572,6 +570,35 @@ func (service serviceUser) SubscribePresence(ctx context.Context, request domain
 	response.Subscribed = true
 	response.JID = dataWaRecipient.ToNonAD().String()
 
+	return response, nil
+}
+
+// checkOnWhatsApp answers /user/check with the canonical JID, and fails
+// rather than answering false when WhatsApp could not be asked.
+// SAYWHAT-PATCH: user-check-jid.
+func (service serviceUser) checkOnWhatsApp(ctx context.Context, client *whatsmeow.Client, phone string) (response domainUser.CheckResponse, err error) {
+	if strings.TrimSpace(phone) == "" {
+		// Upstream answered true here: a blank phone is not a user JID, so it
+		// fell through to the "groups are always present" branch.
+		return response, pkgError.ValidationError("phone: cannot be blank")
+	}
+	utils.SanitizePhone(&phone)
+
+	lookup := func(ctx context.Context, phones []string) ([]types.IsOnWhatsAppResponse, error) {
+		if service.isOnWhatsAppFn != nil {
+			return service.isOnWhatsAppFn(ctx, client, phones)
+		}
+		return client.IsOnWhatsApp(ctx, phones)
+	}
+
+	jid, isOn, err := utils.LookupWhatsappJID(ctx, lookup, phone)
+	if err != nil {
+		return response, err
+	}
+	response.IsOnWhatsApp = isOn
+	if !jid.IsEmpty() {
+		response.JID = jid.String()
+	}
 	return response, nil
 }
 

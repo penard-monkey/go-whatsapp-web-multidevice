@@ -1,9 +1,10 @@
 package usecase
 
-// SAYWHAT-PATCH: user-check-jid. /user/check must hand back the address
-// WhatsApp answered with, not the typed digits, and must fail — not answer
-// "not on WhatsApp" — when the lookup itself fails. saywhat builds chats from
-// that JID and tells the user "could not check" on an error.
+// SAYWHAT-PATCH: user-check-jid. /user/check must hand back the phone JID
+// WhatsApp registered the number under, not the typed digits and never an
+// @lid, and must fail — not answer "not on WhatsApp" — when the lookup itself
+// fails. saywhat builds chats from that JID and tells the user "could not
+// check" on an error. Resolution itself is upstream's ResolveOnWhatsapp.
 
 import (
 	"context"
@@ -11,33 +12,48 @@ import (
 	"errors"
 	"testing"
 
+	domainUser "github.com/aldinokemal/go-whatsapp-web-multidevice/domains/user"
 	pkgError "github.com/aldinokemal/go-whatsapp-web-multidevice/pkg/error"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-	"go.mau.fi/whatsmeow"
 	"go.mau.fi/whatsmeow/types"
 )
 
-func fakeIsOnWhatsApp(queries *[]string, data []types.IsOnWhatsAppResponse, err error) func(context.Context, *whatsmeow.Client, []string) ([]types.IsOnWhatsAppResponse, error) {
-	return func(_ context.Context, _ *whatsmeow.Client, phones []string) ([]types.IsOnWhatsAppResponse, error) {
-		*queries = append(*queries, phones...)
-		return data, err
-	}
+type fakeWhatsappLookup struct {
+	queries  []string
+	answer   []types.IsOnWhatsAppResponse
+	err      error
+	info     map[types.JID]types.UserInfo
+	infoErr  error
+	infoAsks int
+}
+
+func (f *fakeWhatsappLookup) IsOnWhatsApp(_ context.Context, phones []string) ([]types.IsOnWhatsAppResponse, error) {
+	f.queries = append(f.queries, phones...)
+	return f.answer, f.err
+}
+
+func (f *fakeWhatsappLookup) GetUserInfo(_ context.Context, _ []types.JID) (map[types.JID]types.UserInfo, error) {
+	f.infoAsks++
+	return f.info, f.infoErr
+}
+
+func check(t *testing.T, lookup *fakeWhatsappLookup, phone string) (domainUser.CheckResponse, error) {
+	t.Helper()
+	return checkOnWhatsApp(lookup, types.NewJID(phone, types.DefaultUserServer))
 }
 
 // Mexico: the typed 52… number is registered as 521…. The response carries
 // the canonical JID, without the device part WhatsApp may attach.
 func TestUserCheckReturnsTheCanonicalJIDForARegisteredNumber(t *testing.T) {
-	var queries []string
-	canonical := types.JID{User: "5215512345678", Server: types.DefaultUserServer, Device: 3}
-	service := serviceUser{isOnWhatsAppFn: fakeIsOnWhatsApp(&queries, []types.IsOnWhatsAppResponse{
-		{Query: "+525512345678", JID: canonical, IsIn: true},
-	}, nil)}
+	lookup := &fakeWhatsappLookup{answer: []types.IsOnWhatsAppResponse{{
+		Query: "+525512345678", JID: types.JID{User: "5215512345678", Server: types.DefaultUserServer, Device: 3}, IsIn: true,
+	}}}
 
-	response, err := service.checkOnWhatsApp(context.Background(), nil, "525512345678")
+	response, err := check(t, lookup, "525512345678")
 
 	require.NoError(t, err)
-	assert.Equal(t, []string{"+525512345678"}, queries)
+	assert.Equal(t, []string{"+525512345678"}, lookup.queries)
 	assert.True(t, response.IsOnWhatsApp)
 	assert.Equal(t, "5215512345678@s.whatsapp.net", response.JID)
 
@@ -46,19 +62,17 @@ func TestUserCheckReturnsTheCanonicalJIDForARegisteredNumber(t *testing.T) {
 	assert.JSONEq(t, `{"is_on_whatsapp":true,"jid":"5215512345678@s.whatsapp.net"}`, string(body))
 }
 
-// What the pinned whatsmeow actually answers: it queries in LID addressing
-// mode, so JID is the @lid and the phone form arrives as PhoneNumber. The
-// first deploy returned the @lid; the contract is the phone JID.
+// What whatsmeow actually answers: it queries in LID addressing mode, so JID
+// is the @lid and the phone form arrives as PhoneNumber.
 func TestUserCheckReturnsThePhoneJIDWhenWhatsAppAnswersWithALID(t *testing.T) {
-	var queries []string
-	service := serviceUser{isOnWhatsAppFn: fakeIsOnWhatsApp(&queries, []types.IsOnWhatsAppResponse{{
+	lookup := &fakeWhatsappLookup{answer: []types.IsOnWhatsAppResponse{{
 		Query:       "+525512345678",
 		JID:         types.NewJID("148812093993177", types.HiddenUserServer),
 		PhoneNumber: types.NewJID("5215512345678", types.DefaultUserServer),
 		IsIn:        true,
-	}}, nil)}
+	}}}
 
-	response, err := service.checkOnWhatsApp(context.Background(), nil, "525512345678")
+	response, err := check(t, lookup, "525512345678")
 
 	require.NoError(t, err)
 	assert.True(t, response.IsOnWhatsApp)
@@ -66,29 +80,29 @@ func TestUserCheckReturnsThePhoneJIDWhenWhatsAppAnswersWithALID(t *testing.T) {
 }
 
 // Registered, but WhatsApp gave no phone form: the @lid is never handed out
-// as the jid, since opening it would start a second chat.
+// as the jid, since opening it would start a second chat. Upstream confirms
+// the typed number through GetUserInfo instead, and that phone JID is what
+// comes back.
 func TestUserCheckNeverReturnsALIDAsTheJID(t *testing.T) {
-	var queries []string
-	service := serviceUser{isOnWhatsAppFn: fakeIsOnWhatsApp(&queries, []types.IsOnWhatsAppResponse{{
-		Query: "+525512345678",
-		JID:   types.NewJID("148812093993177", types.HiddenUserServer),
-		IsIn:  true,
-	}}, nil)}
+	typed := types.NewJID("525512345678", types.DefaultUserServer)
+	lookup := &fakeWhatsappLookup{
+		answer: []types.IsOnWhatsAppResponse{{Query: "+525512345678", JID: types.NewJID("148812093993177", types.HiddenUserServer), IsIn: true}},
+		info:   map[types.JID]types.UserInfo{typed: {LID: types.NewJID("148812093993177", types.HiddenUserServer)}},
+	}
 
-	response, err := service.checkOnWhatsApp(context.Background(), nil, "525512345678")
+	response, err := check(t, lookup, "525512345678")
 
 	require.NoError(t, err)
 	assert.True(t, response.IsOnWhatsApp)
-	assert.Empty(t, response.JID)
+	assert.Equal(t, "525512345678@s.whatsapp.net", response.JID)
 }
 
 func TestUserCheckOmitsTheJIDForAnUnregisteredNumber(t *testing.T) {
-	var queries []string
-	service := serviceUser{isOnWhatsAppFn: fakeIsOnWhatsApp(&queries, []types.IsOnWhatsAppResponse{
+	lookup := &fakeWhatsappLookup{answer: []types.IsOnWhatsAppResponse{
 		{Query: "+15550000000", JID: types.NewJID("15550000000", types.DefaultUserServer), IsIn: false},
-	}, nil)}
+	}}
 
-	response, err := service.checkOnWhatsApp(context.Background(), nil, "15550000000")
+	response, err := check(t, lookup, "15550000000")
 
 	require.NoError(t, err)
 	assert.False(t, response.IsOnWhatsApp)
@@ -99,22 +113,16 @@ func TestUserCheckOmitsTheJIDForAnUnregisteredNumber(t *testing.T) {
 	assert.JSONEq(t, `{"is_on_whatsapp":false}`, string(body))
 }
 
-// Upstream folded a failed lookup into false. Both a whatsmeow error and an
-// empty answer must now surface as an error the REST layer renders non-200.
+// A failed lookup — of either query upstream makes — must surface as a
+// pkgError the REST layer renders non-200, never as is_on_whatsapp:false.
 func TestUserCheckFailsWhenTheLookupFails(t *testing.T) {
-	cases := map[string]struct {
-		data []types.IsOnWhatsAppResponse
-		err  error
-	}{
-		"whatsmeow error": {err: errors.New("info query timed out")},
-		"empty response":  {data: []types.IsOnWhatsAppResponse{}},
+	cases := map[string]*fakeWhatsappLookup{
+		"IsOnWhatsApp error":            {err: errors.New("info query timed out")},
+		"empty answer, GetUserInfo err": {answer: []types.IsOnWhatsAppResponse{}, infoErr: errors.New("usync timed out")},
 	}
-	for name, tc := range cases {
+	for name, lookup := range cases {
 		t.Run(name, func(t *testing.T) {
-			var queries []string
-			service := serviceUser{isOnWhatsAppFn: fakeIsOnWhatsApp(&queries, tc.data, tc.err)}
-
-			response, err := service.checkOnWhatsApp(context.Background(), nil, "525512345678")
+			response, err := check(t, lookup, "525512345678")
 
 			require.Error(t, err)
 			var generic pkgError.GenericError
@@ -127,13 +135,14 @@ func TestUserCheckFailsWhenTheLookupFails(t *testing.T) {
 }
 
 // A blank phone used to fall through to the non-user branch and answer true.
+// Upstream now rejects it as an invalid JID before anything is sent.
 func TestUserCheckRejectsABlankPhone(t *testing.T) {
-	var queries []string
-	service := serviceUser{isOnWhatsAppFn: fakeIsOnWhatsApp(&queries, nil, nil)}
+	lookup := &fakeWhatsappLookup{}
+	service := serviceUser{whatsappLookup: lookup}
 
-	_, err := service.checkOnWhatsApp(context.Background(), nil, "  ")
+	_, err := service.IsOnWhatsApp(context.Background(), domainUser.CheckRequest{Phone: "  "})
 
-	var validation pkgError.ValidationError
-	require.ErrorAs(t, err, &validation)
-	assert.Empty(t, queries, "nothing is sent to WhatsApp")
+	var invalid pkgError.InvalidJID
+	require.ErrorAs(t, err, &invalid)
+	assert.Empty(t, lookup.queries, "nothing is sent to WhatsApp")
 }

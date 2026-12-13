@@ -4,9 +4,14 @@ Runs this fork 24/7 on the Mac mini (`davidpenas-mini`, macOS 27, arm64) as a
 **new linked WhatsApp device**, and gives Claude its MCP server over the
 internet through **Tailscale Funnel**, protected by gowa's built-in OAuth 2.1.
 
+**This server is only for Claude's MCP connector.** saywhat does not use it:
+saywhat keeps running its own gowa on the laptop (`net.casadelvalle.saywhat.gowa`),
+which stays exactly as it is. The two are separate linked devices of the same
+number. Nothing here sends webhooks, and nothing on the laptop points at the mini.
+
 ```
                        internet                          tailnet only
- Claude ──https──▶ Funnel :443  ─┐               laptop (saywhat, UI) ──▶ serve :9443 ─┐
+ Claude ──https──▶ Funnel :443  ─┐               you (dashboard, curl) ──▶ serve :9443 ─┐
    /mcp  /oauth/*  /.well-known/oauth-* only      │                         whole REST/UI │
                                                   ▼                                      ▼
                                tailscaled (root) ──────────────▶ gowa 127.0.0.1:3000 ◀───┘
@@ -21,6 +26,10 @@ internet through **Tailscale Funnel**, protected by gowa's built-in OAuth 2.1.
 | `com.davidpena.gowa.plist` | System LaunchDaemon running as `davidpena` |
 | `funnel.sh` | `on` / `status` / `off` for the Funnel and tailnet mounts |
 
+The fork's `auth-throttle` patch (see `PATCHES.md`, and "Security" below) is
+what makes the internet-facing login acceptable: it is in the binary
+`build.sh` produces, not in this folder.
+
 ## Design decisions
 
 **Bind 127.0.0.1 only.** gowa listens on exactly one address (`APP_HOST:APP_PORT`).
@@ -32,7 +41,7 @@ to loopback:
   the UI, `/statics` media, `/health` — is a 404 from tailscaled and never
   reaches gowa.
 - **`tailscale serve`, port 9443 (tailnet only):** the whole REST API and UI,
-  for saywhat on the laptop and for you in a browser. Tailscale terminates TLS
+  for you: the dashboard, the pairing QR, `curl` from the laptop. Tailscale terminates TLS
   with the node's real certificate, so it is `https://davidpenas-mini.tail64e62d.ts.net:9443`.
   9443 is deliberately **not** one of Funnel's ports (443, 8443, 10000), so a
   mistyped `tailscale funnel` cannot publish the REST API.
@@ -130,12 +139,19 @@ The plist puts `/opt/homebrew/bin` on `PATH` so the daemon finds it.
 
 ## 2. Get the code and build
 
+The repo is public; no credentials needed. Until this lands on `main`, build
+from the `deploy/mac-mini` branch, which has this kit and the `auth-throttle`
+patch on top of the upstream sync:
+
 ```sh
-git clone https://github.com/penard-monkey/go-whatsapp-web-multidevice.git ~/src/gowa
+mkdir -p ~/src
+git clone --branch deploy/mac-mini https://github.com/penard-monkey/go-whatsapp-web-multidevice.git ~/src/gowa
 cd ~/src/gowa
-git checkout <branch saywhat pins; sync/upstream-v9.12 until it lands on main>
+git log --oneline -1          # the commit you are about to run
 deploy/mac-mini/build.sh
 ```
+
+Once it is merged, switch to `main` (`git switch main && git pull --ff-only`).
 
 `build.sh` refuses a dirty tree (pass `--allow-dirty` only for experiments —
 such a binary cannot be rebuilt), runs `scripts/check-patches.sh`, builds with
@@ -155,10 +171,10 @@ unset pw
 
 Then read `~/gowa/.env` top to bottom. Things to check:
 
-- `APP_TIMEZONE` (set to `America/Bogota`; it only affects timestamps in
-  REST/MCP responses).
+- `APP_TIMEZONE=America/Bogota` only changes the UTC offset shown on
+  timestamps in REST and MCP responses (what Claude sees). Storage and webhooks
+  stay in UTC, so changing it later rewrites nothing.
 - `APP_OS="gowa mac-mini"` — the name the phone shows under Linked devices.
-- The webhook block stays commented until saywhat's side is decided (below).
 
 ## 4. Install the service
 
@@ -240,11 +256,15 @@ or any cloud shell):
 ```sh
 H=https://davidpenas-mini.tail64e62d.ts.net
 
-# MCP asks for a Bearer token and points at its metadata
+# MCP asks for a Bearer token and points at its metadata. Basic is NOT
+# offered from the internet (auth-throttle patch).
 curl -si -X POST $H/mcp | grep -iE '^HTTP|www-authenticate'
 #   HTTP/2 401
 #   www-authenticate: Bearer resource_metadata="https://davidpenas-mini.tail64e62d.ts.net/.well-known/oauth-protected-resource/mcp", scope="mcp"
-#   www-authenticate: Basic realm="GOWA MCP"
+
+# Basic Auth on /mcp is refused from the internet even with the RIGHT
+# password (use a wrong one here; the refusal happens before any check):
+curl -s -o /dev/null -w '%{http_code}\n' -u david:not-the-password -X POST $H/mcp   # 401
 
 curl -s $H/.well-known/oauth-protected-resource/mcp     # resource = .../mcp
 curl -s $H/.well-known/oauth-authorization-server        # issuer, /oauth/* endpoints, S256
@@ -258,11 +278,15 @@ done
 curl -m 5 -s -o /dev/null -w '%{http_code}\n' $H:9443/ || echo "not reachable (good)"
 ```
 
-From the laptop (on the tailnet), the REST API works with Basic Auth:
+From the laptop (on the tailnet), the REST API and Basic Auth on `/mcp` work:
 
 ```sh
 curl -su "david:<password>" https://davidpenas-mini.tail64e62d.ts.net:9443/app/status
 ```
+
+Typing the password wrong more than 5 times in a row from one address gets
+`429 Too Many Requests` with `Retry-After`; wait it out (1 s, then 2 s, 4 s …
+up to 60 s; after 20 failures, the rest of a 15-minute window).
 
 ## 8. Add the Claude connector
 
@@ -286,7 +310,7 @@ password does **not** revoke tokens already issued; removing the username from
 ## 9. Update, roll back, logs
 
 ```sh
-cd ~/src/gowa && git pull --ff-only
+cd ~/src/gowa && git pull --ff-only     # never a force-pushed branch: --ff-only refuses it
 deploy/mac-mini/build.sh --restart
 ```
 
@@ -316,76 +340,43 @@ Logs are not rotated by launchd. If they grow, add a newsyslog rule
 Back up `~/gowa/storages/` (the session, chat store and OAuth DB) while the
 service is stopped, or with `sqlite3 <db> ".backup <file>"`.
 
-## saywhat and this server — open questions
+## Security: the internet-facing login
 
-saywhat currently runs its own gowa on the laptop and depends on it in ways a
-remote server does not satisfy as-is (see `CLAUDE.md`, "The contract saywhat
-depends on"):
+Funnel has no rate limiting, and upstream gowa has none either, so the fork
+carries the **`auth-throttle`** patch (`src/pkg/auththrottle`, row in
+`PATCHES.md`). What reaches the internet, and what guards it:
 
-1. **REST** — covered: saywhat points at `https://davidpenas-mini.tail64e62d.ts.net:9443`
-   with Basic Auth. Its webview sends `Origin: tauri://localhost`, which
-   `APP_TRUSTED_ORIGINS` allows (verified locally: `tauri://localhost` passes the
-   origin guard, any other origin gets `403 CROSS_SITE_REQUEST_BLOCKED`).
-2. **Webhooks** — not covered. saywhat's daemon listens on the laptop's
-   `127.0.0.1:3220`; the mini cannot reach it. It needs a tailnet-reachable
-   listener on the laptop (e.g. `tailscale serve` there, which also gives
-   HTTPS), and the laptop's webhook secret copied into `WHATSAPP_WEBHOOK_SECRET`.
-   A laptop that is asleep misses events; gowa retries a few times, not forever.
-3. **Media files** — not covered. saywhat stores *relative paths* into
-   `<home>/gowa/statics/media` and opens them from its own disk. On the mini
-   those files are on the mini. They would have to be fetched over
-   `:9443/statics/...` or synced, and that is a saywhat change.
-4. **Two linked devices** — the laptop's gowa and the mini are separate linked
-   devices of the same number; both receive everything. Decide whether the
-   laptop's stays (saywhat as today) or retires once 2–3 are solved.
+- **`POST /oauth/authorize`** — the sign-in form Claude sends you to. It takes
+  the `APP_BASIC_AUTH` password. Registration is open (any client can
+  self-register; gowa caps that at 40/hour), so treat it as public.
+- **`POST /mcp`** — Bearer tokens only from the internet. The patch refuses
+  Basic Auth on requests tailscaled marks `Tailscale-Funnel-Request` (and stops
+  advertising it), so OAuth is the only way in. Basic on `/mcp` still works
+  from the tailnet (`:9443`), where tailscaled never sets that header.
 
-## Security: the login page is on the internet, unthrottled
+One limiter covers every password check in the process — the sign-in form,
+Basic on `/mcp`, and REST Basic on `:9443` — so a guesser gets one budget, not
+one per endpoint:
 
-Funnel has no rate limiting, and gowa has none either. Two endpoints accept
-the `APP_BASIC_AUTH` password from anyone on the internet:
+| | |
+| --- | --- |
+| Keyed by | Client IP. Behind tailscaled every request comes from 127.0.0.1, so the address is `X-Forwarded-For` — trusted **only** when the TCP peer is loopback (tailscaled overwrites it; nothing else can reach a loopback bind). |
+| Free failures | 5 per address |
+| Then | 1 s, 2 s, 4 s … 60 s between tries |
+| Lockout | 20 failures in 15 minutes: refused for the rest of that window |
+| Global | 100 failures in 15 minutes across all addresses: free failures drop to 1 for everyone. A first try still goes through, so someone else's attack cannot lock you out. |
+| Refusal | `429` + `Retry-After` (the sign-in form re-renders with "Too many failed sign-in attempts. Try again in N seconds."). The password is **not checked** while locked out, and refused attempts do not extend the lockout. |
+| Success | Clears the address's failures |
+| Memory | At most 10 000 addresses, least recently seen forgotten first |
+| Logs | One WARN per refused attempt in `~/gowa/logs/gowa.err.log`: `auth-throttle: too many failed password attempts …` with `surface`, `ip`, `username`, `retry_after` |
 
-- `POST /oauth/authorize` — the sign-in form. It needs a registered
-  `client_id`, but registration is open (any client can self-register; gowa caps
-  it at 40/hour globally, and one registration is enough).
-- `POST /mcp` with `Authorization: Basic ...` — gowa keeps Basic Auth on the
-  MCP endpoint alongside OAuth.
+It is a lockout rather than a slowed response on purpose: a sleep pins a
+goroutine per attempt and is bypassed by opening more connections. State is in
+memory, so a restart forgets it.
 
-Verified locally through a proxy that copies tailscaled's mount logic: 20 wrong
-passwords in a row on `/oauth/authorize` and 10 on `/mcp` all got an immediate
-`401`, with no delay, lockout or log line beyond the response.
+The password is still the real control: keep it at 40 random characters. To
+watch for attacks:
 
-With a 40-character random password this is not brute-forceable in practice;
-the password length is the real control, so do not shorten it. What is missing
-is defence in depth and visibility. A proposal for a fork patch is in the
-next section; it is **not implemented**.
-
-### Proposal: `SAYWHAT-PATCH: auth-throttle` (not implemented)
-
-**What.** A small in-process limiter in front of the password check, shared by
-`authorizePOST` (`src/ui/mcp/oauth/server.go`), the Basic branch of
-`MCPAuthMiddleware`, and `newBasicAuthMiddleware` (`src/cmd/rest.go`), so all
-three surfaces count against one budget.
-
-**Keyed by** client IP. Behind tailscaled every request arrives from
-127.0.0.1, so the real address is `X-Forwarded-For` — trust it **only** when
-the TCP peer is loopback (tailscaled overwrites the header; a LAN client cannot
-reach a loopback bind). Also keep one global bucket, because a distributed
-guesser has many IPs.
-
-**Policy.** Per IP: 5 failures free, then exponential delay before answering
-(1, 2, 4 … 60 s) and `429` with `Retry-After` past 20 failures in 15 minutes;
-a success resets that IP. Global: past 100 failures in 15 minutes, delay every
-failed attempt by 2 s. Fixed-size LRU (e.g. 10 000 IPs) so it cannot be grown
-into a memory problem. Log each throttled attempt at WARN with IP, username
-and surface, so `gowa.err.log` shows an attack.
-
-**Optional, cheap, separate:** a setting to refuse Basic Auth on `/mcp` for
-Funnel requests (`Tailscale-Funnel-Request: ?1`, trustworthy because the bind
-is loopback), leaving OAuth as the only internet login. Claude never uses Basic.
-
-**Cost.** ~150 lines plus tests (failure counting, reset on success, XFF only
-from loopback, LRU bound, 429 shape). It touches upstream's OAuth handler, so
-it is one more patch to carry through syncs, with a `PATCHES.md` row and
-sentinel like the others. Alternative without a patch: none on Funnel — it has
-no rate-limit knob; it would mean putting Caddy/nginx between tailscaled and
-gowa just for this.
+```sh
+grep 'auth-throttle' ~/gowa/logs/gowa.err.log | tail
+```

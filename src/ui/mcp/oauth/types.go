@@ -3,6 +3,8 @@ package oauth
 import (
 	"errors"
 	"time"
+
+	"github.com/aldinokemal/go-whatsapp-web-multidevice/pkg/auththrottle"
 )
 
 var (
@@ -22,6 +24,11 @@ type Config struct {
 	// Usernames enables startup reconciliation and bounds which subjects may use grants.
 	// Leave nil for a custom credential validator that does not expose an account roster.
 	Usernames []string
+	// Throttle limits password guessing on the sign-in form and on Basic Auth
+	// at /mcp. Pass the limiter the REST API uses so all surfaces share one
+	// budget; nil gives this server a private one.
+	// SAYWHAT-PATCH: auth-throttle
+	Throttle *auththrottle.Limiter
 }
 
 type Client struct {

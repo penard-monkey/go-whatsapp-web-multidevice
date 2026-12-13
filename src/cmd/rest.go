@@ -7,6 +7,7 @@ import (
 	"net/url"
 	"os"
 	"os/signal"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
@@ -15,6 +16,7 @@ import (
 	"github.com/aldinokemal/go-whatsapp-web-multidevice/infrastructure/chatwoot"
 	"github.com/aldinokemal/go-whatsapp-web-multidevice/infrastructure/uiasset"
 	"github.com/aldinokemal/go-whatsapp-web-multidevice/infrastructure/whatsapp"
+	"github.com/aldinokemal/go-whatsapp-web-multidevice/pkg/auththrottle"
 	"github.com/aldinokemal/go-whatsapp-web-multidevice/pkg/utils"
 	uimcp "github.com/aldinokemal/go-whatsapp-web-multidevice/ui/mcp"
 	"github.com/aldinokemal/go-whatsapp-web-multidevice/ui/rest"
@@ -350,10 +352,42 @@ func newCORSMiddleware() fiber.Handler {
 	})
 }
 
+// authThrottle is the one password-guessing limiter for the process: REST
+// Basic Auth here, and the OAuth sign-in form and /mcp Basic Auth through
+// registerMcpOAuth. SAYWHAT-PATCH: auth-throttle
+var authThrottle = auththrottle.New(auththrottle.DefaultConfig)
+
+type throttledKey struct{}
+
 func newBasicAuthMiddleware(accounts basicAuthAccounts) fiber.Handler {
 	return basicauth.New(basicauth.Config{
-		Authorizer: func(username, password string, _ fiber.Ctx) bool {
-			return accounts.validate(username, password)
+		// SAYWHAT-PATCH: auth-throttle — Authorizer only runs for a
+		// well-formed Basic header, so requests without credentials are never
+		// counted. A locked-out address is refused before its password is
+		// checked, and Unauthorized turns that refusal into a 429.
+		Authorizer: func(username, password string, c fiber.Ctx) bool {
+			ip := auththrottle.ClientIP(c)
+			if wait, ok := authThrottle.Begin(ip); !ok {
+				auththrottle.LogThrottled("rest-basic", ip, username, wait)
+				c.Locals(throttledKey{}, wait)
+				return false
+			}
+			if !accounts.validate(username, password) {
+				return false
+			}
+			authThrottle.Succeeded(ip)
+			return true
+		},
+		Unauthorized: func(c fiber.Ctx) error {
+			c.Set(fiber.HeaderCacheControl, "no-store")
+			c.Vary(fiber.HeaderAuthorization)
+			if wait, ok := c.Locals(throttledKey{}).(time.Duration); ok {
+				c.Set(fiber.HeaderRetryAfter, strconv.Itoa(auththrottle.RetryAfterSeconds(wait)))
+				return c.SendStatus(fiber.StatusTooManyRequests)
+			}
+			// Same challenge as fiber's default Unauthorized handler.
+			c.Set(fiber.HeaderWWWAuthenticate, `Basic realm="Restricted", charset="UTF-8"`)
+			return c.SendStatus(fiber.StatusUnauthorized)
 		},
 	})
 }

@@ -12,9 +12,11 @@ import (
 	"net/url"
 	"path"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 
+	"github.com/aldinokemal/go-whatsapp-web-multidevice/pkg/auththrottle"
 	"github.com/gofiber/fiber/v3"
 	"github.com/valyala/fasthttp"
 )
@@ -37,6 +39,7 @@ type Server struct {
 	store              *store
 	validateCredential CredentialValidator
 	now                func() time.Time
+	throttle           *auththrottle.Limiter // SAYWHAT-PATCH: auth-throttle
 }
 
 type dynamicRegistrationRequest struct {
@@ -146,12 +149,18 @@ func New(cfg Config, validateCredential CredentialValidator) (*Server, error) {
 			store.activeSubjects[username] = true
 		}
 	}
+	// SAYWHAT-PATCH: auth-throttle
+	throttle := cfg.Throttle
+	if throttle == nil {
+		throttle = auththrottle.New(auththrottle.DefaultConfig)
+	}
 	return &Server{
 		issuer:             issuer,
 		resource:           resource,
 		store:              store,
 		validateCredential: validateCredential,
 		now:                func() time.Time { return time.Now().UTC() },
+		throttle:           throttle,
 	}, nil
 }
 
@@ -263,13 +272,24 @@ func (s *Server) MCPAuthMiddleware(basic CredentialValidator) fiber.Handler {
 			c.Locals("oauth_client_id", principal.ClientID)
 			return c.Next()
 		case "basic":
-			if basic == nil {
+			// SAYWHAT-PATCH: auth-throttle — from the internet (Tailscale
+			// Funnel) OAuth is the only way in; Basic stays for the tailnet.
+			if basic == nil || auththrottle.FunnelRequest(c) {
 				return s.mcpUnauthorized(c, false, false)
+			}
+			clientIP := auththrottle.ClientIP(c)
+			if wait, ok := s.throttle.Begin(clientIP); !ok {
+				username, _, _ := decodeBasicCredentials(credentials)
+				auththrottle.LogThrottled("mcp-basic", clientIP, username, wait)
+				c.Set(fiber.HeaderRetryAfter, strconv.Itoa(auththrottle.RetryAfterSeconds(wait)))
+				s.setNoStore(c)
+				return c.SendStatus(fiber.StatusTooManyRequests)
 			}
 			username, password, ok := decodeBasicCredentials(credentials)
 			if !ok || !basic(username, password) {
 				return s.mcpUnauthorized(c, true, false)
 			}
+			s.throttle.Succeeded(clientIP)
 			c.Locals(mcpSubjectKey{}, username)
 			return c.Next()
 		default:
@@ -421,9 +441,20 @@ func (s *Server) authorizePOST(c fiber.Ctx) error {
 	if !valid {
 		return nil
 	}
+	// SAYWHAT-PATCH: auth-throttle — a locked-out address is refused before
+	// its password is checked.
+	clientIP := auththrottle.ClientIP(c)
+	if wait, ok := s.throttle.Begin(clientIP); !ok {
+		auththrottle.LogThrottled("oauth-authorize", clientIP, req.Username, wait)
+		seconds := auththrottle.RetryAfterSeconds(wait)
+		c.Set(fiber.HeaderRetryAfter, strconv.Itoa(seconds))
+		return s.renderAuthorize(c, fiber.StatusTooManyRequests, req, client,
+			fmt.Sprintf("Too many failed sign-in attempts. Try again in %d seconds.", seconds))
+	}
 	if !s.validateCredential(req.Username, req.Password) {
 		return s.renderAuthorize(c, fiber.StatusUnauthorized, req, client, "Invalid username or password.")
 	}
+	s.throttle.Succeeded(clientIP)
 	code, err := s.store.issueAuthorizationCode(c.Context(), AuthorizationGrant{
 		ClientID:      req.ClientID,
 		Subject:       req.Username,
@@ -585,7 +616,8 @@ func (s *Server) mcpUnauthorized(c fiber.Ctx, advertiseBasic, invalidBearer bool
 		challenge += `, error="invalid_token"`
 	}
 	c.Set(fiber.HeaderWWWAuthenticate, challenge)
-	if advertiseBasic {
+	// SAYWHAT-PATCH: auth-throttle — never offer Basic to a Funnel client.
+	if advertiseBasic && !auththrottle.FunnelRequest(c) {
 		c.Append(fiber.HeaderWWWAuthenticate, `Basic realm="GOWA MCP"`)
 	}
 	s.setNoStore(c)

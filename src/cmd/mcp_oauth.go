@@ -99,6 +99,7 @@ func registerMcpOAuth(app *fiber.App, dm *whatsapp.DeviceManager, accounts basic
 		ResourceURL: resourceURL,
 		StorageURI:  config.McpOAuthDBURI,
 		Usernames:   usernames,
+		Throttle:    authThrottle, // SAYWHAT-PATCH: auth-throttle
 	}, accounts.validate)
 	if err != nil {
 		return nil, false, err

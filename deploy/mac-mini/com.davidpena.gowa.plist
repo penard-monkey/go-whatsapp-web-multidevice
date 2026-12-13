@@ -1,0 +1,62 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+  gowa on the Mac mini: a system LaunchDaemon, not a user LaunchAgent.
+
+  The mini restarts by itself after a power cut and nobody logs in afterwards.
+  A LaunchAgent (~/Library/LaunchAgents) only runs inside a logged-in GUI
+  session, so it would stay down until someone logged in. A LaunchDaemon in
+  /Library/LaunchDaemons starts at boot; UserName/GroupName drop it to
+  davidpena, so it owns ~/gowa exactly as if David had run it.
+
+  No secrets here: gowa reads ~/gowa/.env from its WorkingDirectory.
+
+  Install (README step 4):
+    sudo install -m 644 -o root -g wheel com.davidpena.gowa.plist /Library/LaunchDaemons/
+    sudo launchctl bootstrap system /Library/LaunchDaemons/com.davidpena.gowa.plist
+-->
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>com.davidpena.gowa</string>
+
+  <key>UserName</key>
+  <string>davidpena</string>
+  <key>GroupName</key>
+  <string>staff</string>
+
+  <key>ProgramArguments</key>
+  <array>
+    <string>/Users/davidpena/gowa/bin/gowa</string>
+    <string>rest</string>
+  </array>
+
+  <key>WorkingDirectory</key>
+  <string>/Users/davidpena/gowa</string>
+
+  <key>EnvironmentVariables</key>
+  <dict>
+    <!-- ffmpeg/ffprobe (audio, video, stickers) come from Homebrew. -->
+    <key>PATH</key>
+    <string>/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
+    <key>HOME</key>
+    <string>/Users/davidpena</string>
+  </dict>
+
+  <key>RunAtLoad</key>
+  <true/>
+  <key>KeepAlive</key>
+  <true/>
+  <!-- Do not respawn faster than every 10 s in a crash loop. -->
+  <key>ThrottleInterval</key>
+  <integer>10</integer>
+  <!-- Files and the sqlite DBs it creates: owner-only by default. -->
+  <key>Umask</key>
+  <integer>63</integer>
+
+  <key>StandardOutPath</key>
+  <string>/Users/davidpena/gowa/logs/gowa.log</string>
+  <key>StandardErrorPath</key>
+  <string>/Users/davidpena/gowa/logs/gowa.err.log</string>
+</dict>
+</plist>

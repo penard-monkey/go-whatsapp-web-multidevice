@@ -1,6 +1,6 @@
 # gowa on the Mac mini
 
-Runs this fork 24/7 on the Mac mini (`davidpenas-mini`, macOS 27, arm64) as a
+Runs this fork 24/7 on the Mac mini (`davidpenas-mac-mini`, macOS 27, arm64) as a
 **new linked WhatsApp device**, and gives Claude its MCP server over the
 internet through **Tailscale Funnel**, protected by gowa's built-in OAuth 2.1.
 
@@ -42,7 +42,7 @@ to loopback:
   reaches gowa.
 - **`tailscale serve`, port 9443 (tailnet only):** the whole REST API and UI,
   for you: the dashboard, the pairing QR, `curl` from the laptop. Tailscale terminates TLS
-  with the node's real certificate, so it is `https://davidpenas-mini.tail64e62d.ts.net:9443`.
+  with the node's real certificate, so it is `https://davidpenas-mac-mini.tail64e62d.ts.net:9443`.
   9443 is deliberately **not** one of Funnel's ports (443, 8443, 10000), so a
   mistyped `tailscale funnel` cannot publish the REST API.
 
@@ -70,7 +70,7 @@ directory. The plist carries no secret and can be committed; the env file is
   path. That is why every target in `funnel.sh` repeats its mount path
   (`--set-path /oauth http://127.0.0.1:3000/oauth`): gowa then sees the
   original path.
-- The `Host` header is preserved, so gowa sees `davidpenas-mini.tail64e62d.ts.net`.
+- The `Host` header is preserved, so gowa sees `davidpenas-mac-mini.tail64e62d.ts.net`.
   tailscaled adds `X-Forwarded-For` (client address), `X-Forwarded-Proto: https`,
   and on Funnel requests `Tailscale-Funnel-Request: ?1`. It strips those headers
   if the client sends them.
@@ -174,6 +174,11 @@ Then read `~/gowa/.env` top to bottom. Things to check:
 - `APP_TIMEZONE=America/Bogota` only changes the UTC offset shown on
   timestamps in REST and MCP responses (what Claude sees). Storage and webhooks
   stay in UTC, so changing it later rewrites nothing.
+- `MCP_OAUTH_ISSUER_URL` / `MCP_OAUTH_RESOURCE_URL` must use the node's real
+  MagicDNS name, which is what Funnel serves and what Claude will see. Check it:
+  `tailscale status --json | python3 -c 'import sys,json;print(json.load(sys.stdin)["Self"]["DNSName"].rstrip("."))'`
+  (it is `davidpenas-mac-mini.tail64e62d.ts.net`; `tailscale funnel` also
+  prints it). A wrong host here makes every OAuth discovery URL point nowhere.
 - `APP_OS="gowa mac-mini"` — the name the phone shows under Linked devices.
 
 ## 4. Install the service
@@ -218,7 +223,7 @@ minutes; ask for another if it does. Then:
 api http://127.0.0.1:3000/app/status                 # "is_logged_in":true
 ```
 
-**QR fallback.** Once step 6 is done, open `https://davidpenas-mini.tail64e62d.ts.net:9443/`
+**QR fallback.** Once step 6 is done, open `https://davidpenas-mac-mini.tail64e62d.ts.net:9443/`
 from the laptop (tailnet only), sign in with the Basic Auth account, and scan
 the QR in the dashboard. Without Tailscale serve, use Screen Sharing to the
 mini and open `http://127.0.0.1:3000/` there.
@@ -254,13 +259,13 @@ From a machine **not** on the tailnet (phone on cellular with Tailscale off,
 or any cloud shell):
 
 ```sh
-H=https://davidpenas-mini.tail64e62d.ts.net
+H=https://davidpenas-mac-mini.tail64e62d.ts.net
 
 # MCP asks for a Bearer token and points at its metadata. Basic is NOT
 # offered from the internet (auth-throttle patch).
 curl -si -X POST $H/mcp | grep -iE '^HTTP|www-authenticate'
 #   HTTP/2 401
-#   www-authenticate: Bearer resource_metadata="https://davidpenas-mini.tail64e62d.ts.net/.well-known/oauth-protected-resource/mcp", scope="mcp"
+#   www-authenticate: Bearer resource_metadata="https://davidpenas-mac-mini.tail64e62d.ts.net/.well-known/oauth-protected-resource/mcp", scope="mcp"
 
 # Basic Auth on /mcp is refused from the internet even with the RIGHT
 # password (use a wrong one here; the refusal happens before any check):
@@ -281,7 +286,7 @@ curl -m 5 -s -o /dev/null -w '%{http_code}\n' $H:9443/ || echo "not reachable (g
 From the laptop (on the tailnet), the REST API and Basic Auth on `/mcp` work:
 
 ```sh
-curl -su "david:<password>" https://davidpenas-mini.tail64e62d.ts.net:9443/app/status
+curl -su "david:<password>" https://davidpenas-mac-mini.tail64e62d.ts.net:9443/app/status
 ```
 
 Typing the password wrong more than 5 times in a row from one address gets
@@ -293,7 +298,7 @@ up to 60 s; after 20 failures, the rest of a 15-minute window).
 Claude → Settings → Connectors → **Add custom connector**, URL:
 
 ```
-https://davidpenas-mini.tail64e62d.ts.net/mcp
+https://davidpenas-mac-mini.tail64e62d.ts.net/mcp
 ```
 
 Leave client ID/secret empty: Claude registers itself (RFC 7591). The browser

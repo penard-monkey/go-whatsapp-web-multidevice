@@ -46,7 +46,7 @@ to loopback:
   9443 is deliberately **not** one of Funnel's ports (443, 8443, 10000), so a
   mistyped `tailscale funnel` cannot publish the REST API.
 
-The alternatives were worse: binding the Tailscale IP (100.98.139.21) fails at
+The alternatives were worse: binding the Tailscale IP (100.x) fails at
 boot whenever gowa starts before tailscaled has its address, and there is no
 second listener to keep 127.0.0.1 working; binding `0.0.0.0` puts the whole
 REST API, Basic Auth only, on the LAN.
